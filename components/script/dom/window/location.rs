@@ -258,13 +258,19 @@ impl Location {
             // FIXME: We should still return the active document if it's same
             //        origin but not fully active. `WindowProxy::document`
             //        currently returns `None` in this case.
-            if let Some(document) = window_proxy.document().filter(|document| {
+            let relevant_document = window_proxy.document();
+            let document_available = relevant_document.is_some();
+            if let Some(document) = relevant_document.filter(|document| {
                 self.entry_settings_object()
                     .origin()
                     .same_origin_domain(&document.origin())
             }) {
                 Ok(Some(document))
             } else {
+                log::warn!(
+                    target: "servo_location_diagnostic",
+                    "Location rejection: relevant_document_available={document_available}; origin_comparison_failed={document_available}"
+                );
                 Err(Error::Security("Location's relevant Document is not same origin-domain with the entry settings object's origin".to_string().into()))
             }
         } else {
