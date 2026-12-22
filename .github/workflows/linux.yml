@@ -60,6 +60,11 @@ on:
 
   workflow_dispatch:
     inputs:
+      verify-artifact:
+        description: Verify the existing diagnostic artifact without rebuilding
+        required: false
+        default: false
+        type: boolean
       profile:
         required: false
         default: "checked-release"
@@ -110,7 +115,132 @@ env:
   SHELL: /bin/bash
 
 jobs:
+  verify-diagnostic:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify-artifact }}
+    name: Verify existing Location diagnostic binary
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check source artifact provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/ablsite/servo/actions/artifacts/17534026663 | python3 -c 'import json,sys; a=json.load(sys.stdin); assert a["id"]==17534026663 and a["name"]=="release-binary-linux" and a["workflow_run"]["id"]==51021958303 and a["workflow_run"]["head_sha"]=="461f984df300c83801d09a002671368d1f53cb08" and a["digest"]=="sha256:aebbe31911b0ed3ff3b0a8c6b701c696fb23a11fb43d6adf13fcdd227e5e58e6" and not a["expired"]; print("Verified artifact ID, SHA and digest metadata")'
+      - name: Download previous release artifact
+        uses: actions/download-artifact@v5
+        with:
+          artifact-ids: '17534026663'
+          path: downloaded
+          github-token: ${{ github.token }}
+          repository: ablsite/servo
+          run-id: '51021958303'
+      - name: Install runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libudev1 libfontconfig1 libgl1 libegl1 libgl1-mesa-dri libx11-xcb1 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer-plugins-bad1.0-0 libgstreamer-gl1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-dejavu-core
+      - name: Execute controlled and public homepage diagnostics
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          tar -xzf downloaded/servo-tech-demo.tar.gz -C extracted
+          EXE=$(find "$PWD/extracted" -type f -name servoshell -print -quit)
+          test -n "$EXE"
+          chmod +x "$EXE"
+          "$EXE" --version
+          grep -aq 'servo_location_diagnostic' "$EXE"
+          echo 'Verified diagnostic log target is present in binary'
+          python3 - "$EXE" <<'PYPROBE'
+          from pathlib import Path
+          from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+          import os, re, subprocess, tempfile, threading, sys, time
+          exe=Path(sys.argv[1]).resolve()
+          root=Path.cwd()/'loc-results'
+          root.mkdir(exist_ok=True)
+          done=threading.Event(); results=[]
+          class Child(BaseHTTPRequestHandler):
+           def log_message(self,*a):pass
+           def do_GET(self):
+            b=b'<!doctype html><title>Local controlled frame</title>'
+            self.send_response(200);self.send_header('Content-Length',str(len(b)));self.send_header('Content-Type','text/html');self.end_headers();self.wfile.write(b)
+          other=ThreadingHTTPServer(('127.0.0.1',0),Child)
+          threading.Thread(target=other.serve_forever,daemon=True).start()
+          class Parent(BaseHTTPRequestHandler):
+           def log_message(self,*a):pass
+           def do_GET(self):
+            if self.path.startswith('/result?'):
+             from urllib.parse import parse_qs,urlsplit
+             q=parse_qs(urlsplit(self.path).query)
+             for name in ['same','cross']:
+              if q.get(name,[''])[0] in ('PASS','FAIL','UNEXPECTED'):results.append((name,q[name][0]))
+             done.set(); self.send_response(204); self.end_headers();return
+            b=('<!doctype html><title>Local Location regression</title><script>'
+               'async function run(){let same="FAIL",cross="FAIL";try{'
+               'let f=document.createElement("iframe");let p=new Promise(r=>f.onload=r);f.src="/frame";document.body.append(f);await p;'
+               'let old=f.contentWindow.location;try{same=(location.pathname==="/"&&old.pathname==="/frame")?"PASS":"FAIL";}catch(e){}'
+               'p=new Promise(r=>f.onload=r);f.src="http://127.0.0.1:'+str(other.server_port)+'/";await p;'
+               'try{void old.pathname;cross="FAIL";}catch(e){cross=e.name==="SecurityError"?"PASS":"UNEXPECTED";}'
+               '}catch(e){cross="UNEXPECTED";}fetch("/result?same="+same+"&cross="+cross);}'
+               'window.addEventListener("load",run,{once:true});</script><body>local test</body>').encode() if self.path=='/' else b'<!doctype html><title>Local frame</title>'
+            self.send_response(200);self.send_header('Content-Type','text/html');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
+          parent=ThreadingHTTPServer(('127.0.0.1',0),Parent);threading.Thread(target=parent.serve_forever,daemon=True).start()
+          env=dict(os.environ,RUST_LOG='warn,servo_location_diagnostic=warn,servoshell::desktop::headless_window=error')
+          def run(name,url,seconds,observer=None,wait_event=None):
+           cfg=root/name;cfg.mkdir(exist_ok=True)
+           log=cfg/'servo.log'
+           args=[str(exe),'--headless','--temporary-storage','--hard-fail',f'--config-dir={cfg}','--window-size=1280x900']
+           if observer:args.append(f'--userscripts={observer}')
+           with log.open('wb') as f:
+            p=subprocess.Popen(args+[url],cwd=exe.parent,env=env,stdout=f,stderr=subprocess.STDOUT)
+            deadline=time.monotonic()+seconds
+            while p.poll() is None and time.monotonic()<deadline:
+             if wait_event and wait_event.wait(0.25): time.sleep(1);break
+             if not wait_event:time.sleep(0.25)
+            observed_exit=p.poll()
+            if observed_exit is None:
+             p.terminate()
+             try:p.wait(5)
+             except subprocess.TimeoutExpired:p.kill();p.wait()
+           txt=log.read_text(errors='replace')
+           pattern=r'Location rejection: relevant_document_available=(true|false); origin_comparison_failed=(true|false)'
+           counts={k:0 for k in ['true,true','false,false','true,false','false,true']}
+           for a,b in re.findall(pattern,txt):counts[a+','+b]+=1
+           error_count=txt.count("Location's relevant Document is not same origin-domain with the entry settings object's origin")
+           flags={}
+           for k in ['OBS_PAGE_COMPLETE','OBS_CHATGPT_TITLE','OBS_CHALLENGE','OBS_LOCATION_SECURITYERROR']:
+            flags[k]=txt.count('[LOC-PROBE] '+k)
+           print(f'RESULT {name}: observed_exit={observed_exit}; target_error_lines={error_count}; diagnostic_counts={counts}; observer={flags}',flush=True)
+           return counts,flags,observed_exit
+          try:
+           local,_,exitcode=run('controlled',f'http://127.0.0.1:{parent.server_port}/',25,wait_event=done)
+           print('RESULT controlled cases:',results,flush=True)
+           if results!=[('same','PASS'),('cross','PASS')]:
+            print('Controlled fixture not fully passed; public test not started.',flush=True);sys.exit(2)
+           if '--local-only' not in sys.argv:
+            obs=root/'userscripts';obs.mkdir(exist_ok=True)
+            (obs/'observe.js').write_text("""(() => {
+              if (window.top !== window) return;
+              const mark = (s) => console.error('[LOC-PROBE] ' + s);
+              const sample = () => {
+                if (document.readyState === 'complete') mark('OBS_PAGE_COMPLETE');
+                if (/^ChatGPT/i.test(document.title)) mark('OBS_CHATGPT_TITLE');
+                if (/just a moment|verify you are human|access denied/i.test(document.title)) mark('OBS_CHALLENGE');
+              };
+              window.addEventListener('error', e => {
+                if (e.error?.name === 'SecurityError' && String(e.message||'').includes('Location')) mark('OBS_LOCATION_SECURITYERROR');
+              }, true);
+              window.addEventListener('load',sample,{once:true});
+              setTimeout(sample,2000);
+            })();""")
+            run('public', 'https://chatgpt.com/', 45, observer=obs)
+          finally:
+           parent.shutdown();other.shutdown()
+          PYPROBE
+
   common:
+    if: ${{ !inputs.verify-artifact }}
     name: Call common Linux workflow for x86_64
     uses: ./.github/workflows/linux-common.yml
     secrets: inherit
